@@ -3,6 +3,7 @@
 import asyncio
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import click
@@ -425,6 +426,89 @@ def status(ctx, address: str | None, session_key: str | None):
                 title="Pocket Status",
                 border_style="cyan",
             ))
+
+    asyncio.run(_run())
+
+
+@cli.command("rec-test")
+@click.option("--address", default=None, help="BLE address of your Pocket device.")
+@click.option("--key", "session_key", default=None, help="Session key for authentication.")
+@click.option("--hold", default=8.0, show_default=True,
+              help="Seconds to let a started recording run before stopping it.")
+@click.pass_context
+def rec_test(ctx, address: str | None, session_key: str | None, hold: float):
+    """Experiment: can a recording be started and stopped over Bluetooth?
+
+    Sends the untested commands the vendor app names (STA, PAU, RESU, STO)
+    and prints everything the device answers. A recording that starts is
+    always stopped again before the command ends.
+    """
+    config = ctx.obj["config"]
+    address = _require_address(address, config)
+    session_key = _require_session_key(session_key, config)
+
+    async def _run():
+        async with PocketCommander(address) as cmd:
+            if not await cmd.authenticate(session_key):
+                console.print("[red]Authentication failed.[/red]")
+                return
+            t0 = time.monotonic()
+            shown = 0
+
+            def dump():
+                nonlocal shown
+                for when, text in cmd.messages[shown:]:
+                    console.print(f"  [green]{when - t0:6.2f}s <<< {text}[/green]")
+                shown = len(cmd.messages)
+
+            async def send(command: str, wait: float = 4.0) -> int:
+                dump()
+                console.print(f"  [cyan]{time.monotonic() - t0:6.2f}s >>> APP&{command}[/cyan]")
+                since = await cmd.send_nowait(command)
+                await asyncio.sleep(wait)
+                dump()
+                return since
+
+            def started(since: int) -> bool:
+                return any(text.startswith("MCU&STA") for _, text in cmd.messages[since:])
+
+            def stopped(since: int) -> bool:
+                return any(text.startswith("MCU&STO") for _, text in cmd.messages[since:])
+
+            for info in ("FW", "BAT", "REC&SECEN", "STE"):
+                await send(info, wait=1.0)
+            await cmd.start_audio_sink()
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            winner = None
+            for candidate in ("STA", f"STA&{stamp}", "REC&STA", "RESU"):
+                since = await send(candidate)
+                state = await send("STE", wait=1.0)
+                busy = any(text.startswith("MCU&STE&") and text != "MCU&STE&0"
+                           for _, text in cmd.messages[state:])
+                if started(since) or busy:
+                    winner = candidate
+                    break
+
+            if winner is None:
+                console.print("\n[bold red]RESULT: no candidate started a recording.[/bold red]")
+                return
+
+            console.print(f"\n[bold green]APP&{winner} started a recording.[/bold green] "
+                          f"Letting it run {hold:.0f} s (say something).")
+            await asyncio.sleep(hold)
+            await send("PAU", wait=3.0)
+            await send("RESU", wait=3.0)
+            since = await send("STO", wait=5.0)
+            await send("STE", wait=1.0)
+            if stopped(since):
+                console.print(f"\n[bold green]RESULT: start (APP&{winner}) and stop "
+                              f"(APP&STO) both work.[/bold green] "
+                              f"Live audio bytes seen: {cmd.discarded_audio_bytes}")
+            else:
+                console.print(f"\n[bold yellow]RESULT: APP&{winner} started a recording but "
+                              f"APP&STO did not stop it. Stop it with the side button."
+                              f"[/bold yellow]")
 
     asyncio.run(_run())
 
